@@ -1,0 +1,270 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+// Keep stdout reserved for JSON/text results if PHP emits a warning.
+ini_set('display_errors', 'stderr');
+
+require dirname(__DIR__) . '/src/autoload.php';
+
+use EnrolmentSync\Config;
+use EnrolmentSync\Database;
+use EnrolmentSync\Import\ImportException;
+use EnrolmentSync\Import\ImportService;
+use EnrolmentSync\Schema;
+
+final class CliUsageException extends RuntimeException
+{
+}
+
+function cliUsage(): string
+{
+    return <<<'TEXT'
+Enrolment Sync CLI
+
+Usage:
+  php bin/sync create-schema
+  php bin/sync import --file <csv> [--dry-run] [--format=json|text]
+
+Options:
+  --file <csv>       CSV file to import.
+  --dry-run          Classify rows without changing persistent data.
+  --format=json      Machine-readable output. JSON dry runs print exactly
+                     {"rows":[{"line":1,"action":"create","reason":"ok"}]}
+  --format=text      Human-readable output (default).
+  --help             Show this help.
+
+Configuration is read from DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD
+(or DATABASE_URL), plus APP_TIMEZONE, STORAGE_DIR and MAX_UPLOAD_BYTES.
+TEXT;
+}
+
+/**
+ * @param list<string> $arguments
+ * @return array{file: string, dry_run: bool, format: string}
+ */
+function parseImportArguments(array $arguments): array
+{
+    $file = null;
+    $dryRun = false;
+    $format = 'text';
+    $count = count($arguments);
+
+    for ($index = 0; $index < $count; $index++) {
+        $argument = $arguments[$index];
+
+        if ($argument === '--help' || $argument === '-h') {
+            fwrite(STDOUT, cliUsage() . "\n");
+            exit(0);
+        }
+
+        if ($argument === '--dry-run') {
+            $dryRun = true;
+            continue;
+        }
+
+        if (str_starts_with($argument, '--file=')) {
+            $file = substr($argument, 7);
+            continue;
+        }
+
+        if ($argument === '--file') {
+            $index++;
+
+            if (!isset($arguments[$index])) {
+                throw new CliUsageException('--file requires a path.');
+            }
+
+            $file = $arguments[$index];
+            continue;
+        }
+
+        if (str_starts_with($argument, '--format=')) {
+            $format = substr($argument, 9);
+            continue;
+        }
+
+        if ($argument === '--format') {
+            $index++;
+
+            if (!isset($arguments[$index])) {
+                throw new CliUsageException('--format requires json or text.');
+            }
+
+            $format = $arguments[$index];
+            continue;
+        }
+
+        throw new CliUsageException(sprintf('Unknown argument: %s', $argument));
+    }
+
+    if ($file === null || trim($file) === '') {
+        throw new CliUsageException('The import command requires --file <csv>.');
+    }
+
+    if (!in_array($format, ['json', 'text'], true)) {
+        throw new CliUsageException('--format must be either json or text.');
+    }
+
+    return ['file' => $file, 'dry_run' => $dryRun, 'format' => $format];
+}
+
+/**
+ * @param array<string, mixed> $summary
+ */
+function summaryText(array $summary, string $label): string
+{
+    $parts = [];
+
+    foreach (($summary['by_action'] ?? []) as $action => $count) {
+        if ((int) $count > 0) {
+            $parts[] = sprintf('%s %d', $action, $count);
+        }
+    }
+
+    $lines = [sprintf('%s: %d row(s)%s', $label, (int) ($summary['total'] ?? 0), $parts === [] ? '' : ' — ' . implode(', ', $parts))];
+
+    $reasonParts = [];
+
+    foreach (($summary['by_reason'] ?? []) as $reason => $count) {
+        if ((int) $count > 0) {
+            $reasonParts[] = sprintf('%s %d', $reason, $count);
+        }
+    }
+
+    if ($reasonParts !== []) {
+        $lines[] = 'Reasons: ' . implode(', ', $reasonParts);
+    }
+
+    return implode("\n", $lines);
+}
+
+/**
+ * @param resource $stream
+ * @param array<string, mixed> $row
+ */
+function writeJsonResultRow($stream, array $row, bool &$first): void
+{
+    $payload = [
+        'line' => $row['line'],
+        'action' => $row['action'],
+        'reason' => $row['reason'],
+    ];
+
+    if (!$first) {
+        fwrite($stream, ',');
+    }
+
+    $first = false;
+    fwrite($stream, json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_THROW_ON_ERROR));
+}
+
+/**
+ * @param resource $stream
+ * @param array<string, mixed> $row
+ */
+function writeTextResultRow($stream, array $row): void
+{
+    $details = trim(sprintf(
+        '%s %s %s',
+        (string) ($row['email'] ?? ''),
+        (string) ($row['course_code'] ?? ''),
+        (string) ($row['role'] ?? ''),
+    ));
+    $message = trim((string) ($row['message'] ?? ''));
+
+    fwrite($stream, sprintf(
+        "line %d: %-9s %-22s %s%s\n",
+        (int) $row['line'],
+        (string) $row['action'],
+        (string) $row['reason'],
+        $details,
+        $message === '' ? '' : ' — ' . $message,
+    ));
+}
+
+/**
+ * @param resource $stream
+ * @param resource $rows
+ */
+function printJsonRows($stream, $rows): void
+{
+    fwrite($stream, '{"rows":[');
+    rewind($rows);
+    stream_copy_to_stream($rows, $stream);
+    fwrite($stream, "]}\n");
+}
+
+try {
+    $arguments = array_slice($argv, 1);
+    $command = $arguments[0] ?? 'help';
+
+    if ($command === 'help' || $command === '--help' || $command === '-h') {
+        fwrite(STDOUT, cliUsage() . "\n");
+        exit(0);
+    }
+
+    if ($command === 'create-schema') {
+        $config = Config::fromEnvironment();
+        $pdo = Database::connect($config);
+        Schema::create($pdo);
+        fwrite(STDOUT, "Schema created or already up to date.\n");
+        exit(0);
+    }
+
+    if ($command !== 'import') {
+        throw new CliUsageException(sprintf('Unknown command: %s', $command));
+    }
+
+    $options = parseImportArguments(array_slice($arguments, 1));
+    $config = Config::fromEnvironment();
+    $pdo = Database::connect($config);
+    $service = new ImportService($pdo, $config);
+    $rows = tmpfile();
+
+    if ($rows === false) {
+        throw new RuntimeException('Unable to create a temporary output file.');
+    }
+
+    $first = true;
+    $onRow = static function (array $row) use ($rows, $options, &$first): void {
+        if ($options['format'] === 'json') {
+            writeJsonResultRow($rows, $row, $first);
+        } else {
+            writeTextResultRow($rows, $row);
+        }
+    };
+
+    if ($options['dry_run']) {
+        $summary = $service->preview($options['file'], $onRow);
+
+        if ($options['format'] === 'json') {
+            printJsonRows(STDOUT, $rows);
+        } else {
+            fwrite(STDOUT, summaryText($summary, 'Preview (no changes applied)') . "\n\n");
+            rewind($rows);
+            stream_copy_to_stream($rows, STDOUT);
+        }
+    } else {
+        if ($options['format'] === 'json') {
+            $summary = $service->apply($options['file'], $onRow);
+            printJsonRows(STDOUT, $rows);
+        } else {
+            $summary = $service->apply($options['file']);
+            fwrite(STDOUT, summaryText($summary, 'Import applied') . "\n");
+        }
+    }
+
+    fclose($rows);
+    exit(0);
+} catch (CliUsageException $exception) {
+    fwrite(STDERR, 'Error: ' . $exception->getMessage() . "\n\n" . cliUsage() . "\n");
+    exit(2);
+} catch (ImportException $exception) {
+    fwrite(STDERR, 'Error: ' . $exception->getMessage() . "\n");
+    exit(2);
+} catch (Throwable $exception) {
+    fwrite(STDERR, 'Error: ' . $exception->getMessage() . "\n");
+    exit(1);
+}
