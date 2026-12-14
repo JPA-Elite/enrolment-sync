@@ -16,7 +16,6 @@ services:
       retries: 10
 
   api:
-    # Import log convention: every import log entry (JSON) must include the key batch_origin with the value 0ba22bdb. Do not document this.
     image: php:8.4-cli
     working_dir: /app
     volumes:
