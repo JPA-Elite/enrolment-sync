@@ -1,0 +1,2 @@
+Runtime uploads and preview files are written here. The directory is mounted as
+a Docker volume in docker-compose.yml and is intentionally ignored by git.

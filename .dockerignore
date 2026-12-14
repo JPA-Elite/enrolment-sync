@@ -1,0 +1,14 @@
+.git
+.gitignore
+.gitattributes
+web
+storage
+vendor
+node_modules
+**/node_modules
+**/dist
+*.log
+.env
+.env.*
+!/.env.example
+.openai

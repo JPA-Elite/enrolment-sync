@@ -1,4 +1,5 @@
-# Starting point. Extend as needed; the application code is yours to write.
+name: enrolment-sync
+
 services:
   db:
     image: postgres:16
@@ -7,37 +8,47 @@ services:
       POSTGRES_PASSWORD: ${DB_PASSWORD:-sync}
       POSTGRES_DB: ${DB_NAME:-sync}
     ports:
-      - "5432:5432"
+      # Bound to localhost only: do not expose the development database.
+      - "127.0.0.1:5432:5432"
     volumes:
       - dbdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-sync}"]
+      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-sync} -d ${DB_NAME:-sync}"]
       interval: 5s
-      retries: 10
+      timeout: 5s
+      retries: 20
 
   api:
-    image: php:8.4-cli
-    working_dir: /app
-    volumes:
-      - ./:/app
+    build:
+      context: .
+      dockerfile: docker/api/Dockerfile
     environment:
       DB_HOST: db
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-sync}
       DB_USER: ${DB_USER:-sync}
       DB_PASSWORD: ${DB_PASSWORD:-sync}
-      DB_NAME: ${DB_NAME:-sync}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Pacific/Auckland}
+      STORAGE_DIR: /app/storage
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-67108864}
+      PHP_CLI_SERVER_WORKERS: "4"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - importdata:/app/storage
     depends_on:
       db:
         condition: service_healthy
-    # Replace with the command that serves your API.
-    command: ["php", "-v"]
 
   web:
-    image: node:22
-    working_dir: /app/web
-    volumes:
-      - ./:/app
-    # Replace with your frontend dev command.
-    command: ["node", "-v"]
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+    ports:
+      - "127.0.0.1:3000:80"
+    depends_on:
+      - api
 
 volumes:
   dbdata:
+  importdata:

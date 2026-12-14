@@ -1,0 +1,22 @@
+# Dependencies and build output
+web/node_modules/
+web/dist/
+web/.vite/
+vendor/
+node_modules/
+
+# Runtime files
+storage/*
+!storage/.gitkeep
+*.log
+
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
